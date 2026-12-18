@@ -3,25 +3,34 @@
 # Majors, non-dependency ecosystems (e.g. github-actions) and PRs with non-Dependabot
 # commits are left open for review.
 # Note: merges made with GITHUB_TOKEN do not trigger other on-push workflows.
+#
+# Split into jobs so updated packages never run alongside a token that can write:
+#   check - decides eligibility; read-only, runs no package code
+#   test  - installs, builds and tests; read-only token, not left on disk
+#   merge - merges the exact commit that was tested; runs no package code
 name: Dependabot auto-merge
 
 on:
   pull_request:
     types: [opened, synchronize, reopened]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: dependabot-automerge-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  automerge:
+  check:
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+      dirs: ${{ steps.manifests.outputs.dirs }}
     env:
       PR_URL: ${{ github.event.pull_request.html_url }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -77,24 +86,41 @@ jobs:
           fi
           echo "eligible=true" >> "$GITHUB_OUTPUT"
 
-      - name: Check out PR
+      - name: List changed manifest directories
+        id: manifests
         if: steps.gate.outputs.eligible == 'true'
+        run: |
+          set -euo pipefail
+          dirs=$(gh pr diff "$PR_URL" --name-only \
+            | { grep -E '(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|uv\.lock|go\.mod|go\.sum)$' || true; } \
+            | { grep -vE '(^|/)node_modules/' || true; } | xargs -r -n1 dirname | sort -u)
+          if [ -z "$dirs" ]; then echo "::error::No manifest changes found; not merging."; exit 1; fi
+          { echo "dirs<<DIRS_EOF"; echo "$dirs"; echo "DIRS_EOF"; } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check
+    if: needs.check.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out PR
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node
-        if: steps.gate.outputs.eligible == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 'lts/*'
 
       - name: Install, build and test changed manifests
-        if: steps.gate.outputs.eligible == 'true'
+        env:
+          DIRS: ${{ needs.check.outputs.dirs }}
         run: |
           set -euo pipefail
-          mapfile -t dirs < <(gh pr diff "$PR_URL" --name-only \
-            | grep -E '(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|uv\.lock|go\.mod|go\.sum)$' \
-            | grep -vE '(^|/)node_modules/' | xargs -r -n1 dirname | sort -u)
-          if [ "${#dirs[@]}" -eq 0 ]; then echo "::error::No manifest changes found; not merging."; exit 1; fi
+          mapfile -t dirs <<< "$DIRS"
           has_script() {
             node -e 'const s=(require("./package.json").scripts)||{};const v=s[process.argv[1]];process.exit(v&&!/no test specified/.test(v)?0:1)' "$1"
           }
@@ -143,7 +169,18 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Merge
-        if: steps.gate.outputs.eligible == 'true'
-        working-directory: ${{ runner.temp }}
-        run: gh pr merge "$PR_URL" --squash --delete-branch
+  merge:
+    needs: [check, test]
+    if: needs.check.outputs.eligible == 'true' && needs.test.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the tested commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --squash --delete-branch --match-head-commit "$HEAD_SHA"
