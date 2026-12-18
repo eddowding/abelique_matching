@@ -1,0 +1,20 @@
+# Dependabot: weekly (Monday). Minor+patch version updates arrive as one grouped PR per
+# ecosystem, security updates are grouped too, majors stay as individual PRs.
+# Patch/minor PRs auto-merge via .github/workflows/dependabot-automerge.yml once they
+# install, build and test cleanly.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
