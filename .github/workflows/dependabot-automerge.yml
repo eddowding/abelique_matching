@@ -1,0 +1,149 @@
+# Auto-merge Dependabot patch/minor updates once they install, build and test cleanly.
+# Self-contained gate (no branch protection needed): any failing step means no merge.
+# Majors, non-dependency ecosystems (e.g. github-actions) and PRs with non-Dependabot
+# commits are left open for review.
+# Note: merges made with GITHUB_TOKEN do not trigger other on-push workflows.
+name: Dependabot auto-merge
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  automerge:
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether the update is eligible
+        id: gate
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+        run: |
+          echo "ecosystem=${ECOSYSTEM:-<none>} update-type=${UPDATE_TYPE:-<none>}"
+          case "$ECOSYSTEM" in
+            npm_and_yarn|pip|uv|go_modules) ;;
+            *) echo "::notice::Ecosystem '${ECOSYSTEM:-unknown}' is not auto-merged."; echo "eligible=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          if [ -z "$UPDATE_TYPE" ] || [ "$UPDATE_TYPE" = "null" ]; then
+            # Grouped security PRs come back with no update-type: derive the highest
+            # bump from the PR body (0.x minor bumps count as major). No versions = skip.
+            UPDATE_TYPE=$(gh pr view "$PR_URL" --json body --jq .body | python3 -c '
+          import re, sys
+          b = sys.stdin.read()
+          pairs = re.findall(r"^\|[^|]+\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|", b, re.M)
+          pairs += re.findall(r"^Updates `[^`]+` from (\S+) to (\S+)", b, re.M)
+          def ver(v):
+              m = re.match(r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", v)
+              return [int(x or 0) for x in m.groups()] if m else None
+          rank = 0
+          for a, c in pairs:
+              A, C = ver(a), ver(c)
+              if not A or not C: rank = 3; break
+              if C[0] != A[0] or (A[0] == 0 and C[1] != A[1]): rank = max(rank, 3)
+              elif C[1] != A[1]: rank = max(rank, 2)
+              else: rank = max(rank, 1)
+          print(["", "version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"][rank])
+          ')
+            echo "derived update-type from PR body: ${UPDATE_TYPE:-<none>}"
+          fi
+          case "$UPDATE_TYPE" in
+            version-update:semver-patch|version-update:semver-minor) ;;
+            *) echo "::notice::Update type '${UPDATE_TYPE:-unknown}' is not patch/minor; leaving for review."; echo "eligible=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          others=$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER/commits" --paginate --jq '.[] | select(.author.login != "dependabot[bot]") | .sha' | wc -l)
+          if [ "$others" -gt 0 ]; then
+            echo "::notice::PR has $others non-Dependabot commit(s); leaving for review."
+            echo "eligible=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "eligible=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check out PR
+        if: steps.gate.outputs.eligible == 'true'
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        if: steps.gate.outputs.eligible == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+
+      - name: Install, build and test changed manifests
+        if: steps.gate.outputs.eligible == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t dirs < <(gh pr diff "$PR_URL" --name-only \
+            | grep -E '(^|/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|uv\.lock|go\.mod|go\.sum)$' \
+            | grep -vE '(^|/)node_modules/' | xargs -r -n1 dirname | sort -u)
+          if [ "${#dirs[@]}" -eq 0 ]; then echo "::error::No manifest changes found; not merging."; exit 1; fi
+          has_script() {
+            node -e 'const s=(require("./package.json").scripts)||{};const v=s[process.argv[1]];process.exit(v&&!/no test specified/.test(v)?0:1)' "$1"
+          }
+          for d in "${dirs[@]}"; do
+            echo "::group::$d"
+            pushd "$d" >/dev/null
+            if [ -f go.mod ]; then
+              go build ./...
+              go test ./...
+            elif [ -f package.json ]; then
+              if [ -f pnpm-lock.yaml ]; then
+                command -v corepack >/dev/null || npm i -g corepack
+                corepack enable
+                pnpm install --frozen-lockfile
+                run="pnpm run"
+              elif [ -f yarn.lock ]; then
+                command -v corepack >/dev/null || npm i -g corepack
+                corepack enable
+                yarn install --immutable 2>/dev/null || yarn install --frozen-lockfile
+                run="yarn run"
+              elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+                npm i -g bun
+                bun install --frozen-lockfile
+                run="bun run"
+              elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+                npm ci
+                run="npm run"
+              else
+                echo "::error::No lockfile in $d; not merging."; exit 1
+              fi
+              if has_script build; then $run build; fi
+              if has_script test; then $run test; fi
+            elif [ -f uv.lock ]; then
+              pip install uv
+              uv sync --frozen
+            elif compgen -G "requirements*.txt" >/dev/null; then
+              python -m venv "$RUNNER_TEMP/venv-ci"
+              . "$RUNNER_TEMP/venv-ci/bin/activate"
+              for f in requirements*.txt; do pip install -r "$f"; done
+              python -m compileall -q .
+              deactivate
+            else
+              echo "::error::Unrecognised manifest directory $d; not merging."; exit 1
+            fi
+            popd >/dev/null
+            echo "::endgroup::"
+          done
+
+      - name: Merge
+        if: steps.gate.outputs.eligible == 'true'
+        working-directory: ${{ runner.temp }}
+        run: gh pr merge "$PR_URL" --squash --delete-branch
